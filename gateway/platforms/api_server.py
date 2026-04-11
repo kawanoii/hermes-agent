@@ -50,6 +50,10 @@ DEFAULT_PORT = 8642
 MAX_STORED_RESPONSES = 100
 MAX_REQUEST_BYTES = 1_000_000  # 1 MB default limit for POST bodies
 
+# Streaming think block filter constants
+_OPEN_TAGS = ("<REASONING_SCRATCHPAD>", "<think>", "<reasoning>", "<thinking>", "<THINKING>")
+_CLOSE_TAGS = ("</REASONING_SCRATCHPAD>", "</think>", "</reasoning>", "</thinking>", "</THINKING>")
+
 
 def check_api_server_requirements() -> bool:
     """Check if API server dependencies are available."""
@@ -499,6 +503,7 @@ class APIServerAdapter(BasePlatformAdapter):
             )
 
         stream = body.get("stream", False)
+        stream_reasoning = body.get("stream_reasoning", True)
 
         # Extract system message (becomes ephemeral system prompt layered ON TOP of core)
         system_prompt = None
@@ -553,6 +558,10 @@ class APIServerAdapter(BasePlatformAdapter):
             import queue as _q
             _stream_q: _q.Queue = _q.Queue()
 
+            # Per-stream state for think block filtering
+            _in_thinking = [False]  # Use list for closure mutation
+            _think_buffer = [""]    # Accumulate content between tags
+
             def _on_delta(delta):
                 # Filter out None — the agent fires stream_delta_callback(None)
                 # to signal the CLI display to close its response box before
@@ -561,7 +570,49 @@ class APIServerAdapter(BasePlatformAdapter):
                 # response, causing Open WebUI (and similar frontends) to miss
                 # the final answer after tool calls.  The SSE loop detects
                 # completion via agent_task.done() instead.
-                if delta is not None:
+                if delta is None:
+                    return
+
+                if not stream_reasoning:
+                    # Use state machine to filter think blocks (like CLI)
+                    _think_buffer[0] += delta
+                    buffer = _think_buffer[0]
+                    output = ""
+
+                    if not _in_thinking[0]:
+                        # Look for open tag
+                        for tag in _OPEN_TAGS:
+                            idx = buffer.find(tag)
+                            if idx != -1:
+                                output += buffer[:idx]
+                                _in_thinking[0] = True
+                                _think_buffer[0] = buffer[idx + len(tag):]
+                                break
+                        else:
+                            # No open tag - check for partial tag at end
+                            for tag in _OPEN_TAGS:
+                                for i in range(1, len(tag)):
+                                    if buffer.endswith(tag[:i]):
+                                        output += buffer[:-i]
+                                        _think_buffer[0] = buffer[len(output):]
+                                        break
+                            if not output:
+                                return
+                    else:
+                        # Inside thinking block - look for close tag
+                        for tag in _CLOSE_TAGS:
+                            idx = buffer.find(tag)
+                            if idx != -1:
+                                _in_thinking[0] = False
+                                _think_buffer[0] = buffer[idx + len(tag):]
+                                break
+                        # Keep accumulating if no close tag found
+                        return
+
+                    if output:
+                        _stream_q.put(output)
+                else:
+                    # stream_reasoning=True: emit as-is
                     _stream_q.put(delta)
 
             def _on_tool_progress(event_type, name, preview, args, **kwargs):
