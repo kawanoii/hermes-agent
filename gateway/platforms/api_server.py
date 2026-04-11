@@ -411,6 +411,7 @@ class APIServerAdapter(BasePlatformAdapter):
         session_id: Optional[str] = None,
         stream_delta_callback=None,
         tool_progress_callback=None,
+        reasoning_callback=None,
     ) -> Any:
         """
         Create an AIAgent instance using the gateway's runtime config.
@@ -449,6 +450,7 @@ class APIServerAdapter(BasePlatformAdapter):
             platform="api_server",
             stream_delta_callback=stream_delta_callback,
             tool_progress_callback=tool_progress_callback,
+            reasoning_callback=reasoning_callback,
             session_db=self._ensure_session_db(),
             fallback_model=fallback_model,
         )
@@ -626,6 +628,11 @@ class APIServerAdapter(BasePlatformAdapter):
                 label = preview or name
                 _stream_q.put(f"\n`{emoji} {label}`\n")
 
+            def _on_reasoning(text):
+                """Handle reasoning content from separate channel (e.g., Anthropic reasoning_content)."""
+                if text and stream_reasoning:
+                    _stream_q.put(text)
+
             # Start agent in background.  agent_ref is a mutable container
             # so the SSE writer can interrupt the agent on client disconnect.
             agent_ref = [None]
@@ -636,6 +643,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id,
                 stream_delta_callback=_on_delta,
                 tool_progress_callback=_on_tool_progress,
+                reasoning_callback=_on_reasoning,
                 agent_ref=agent_ref,
             ))
 
@@ -1342,6 +1350,7 @@ class APIServerAdapter(BasePlatformAdapter):
         session_id: Optional[str] = None,
         stream_delta_callback=None,
         tool_progress_callback=None,
+        reasoning_callback=None,
         agent_ref: Optional[list] = None,
     ) -> tuple:
         """
@@ -1363,6 +1372,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id,
                 stream_delta_callback=stream_delta_callback,
                 tool_progress_callback=tool_progress_callback,
+                reasoning_callback=reasoning_callback,
             )
             if agent_ref is not None:
                 agent_ref[0] = agent
@@ -1475,6 +1485,20 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
+        # Also wire reasoning_callback for reasoning-content events
+        def _reasoning_cb(text: str) -> None:
+            if not text:
+                return
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, {
+                    "event": "reasoning.available",
+                    "run_id": run_id,
+                    "timestamp": time.time(),
+                    "text": text,
+                })
+            except Exception:
+                pass
+
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
 
@@ -1530,6 +1554,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     session_id=session_id,
                     stream_delta_callback=_text_cb,
                     tool_progress_callback=event_cb,
+                    reasoning_callback=_reasoning_cb,
                 )
                 def _run_sync():
                     r = agent.run_conversation(
